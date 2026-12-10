@@ -18,11 +18,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup pnpm
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-        with:
-          version: 12.23.0
 
       - name: Setup node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -30,94 +29,82 @@ jobs:
           node-version: 26.13.1
           cache: pnpm
 
+      - name: Validate release version
+        id: release_version
+        run: |
+          version=$(jq -er '.version' package.json)
+          module_version=$(jq -er '.version' src/module.json)
+          if [[ "$version" != "$module_version" ]]; then
+            echo "The version in package.json must match src/module.json." >&2
+            exit 1
+          fi
+          if [[ "$version" != "${GITHUB_REF_NAME#v}" ]]; then
+            echo "The tag must match the version in package.json." >&2
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Check CycloneDX SBOM
+        run: pnpm run sbom:check
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-
-      - name: Extract tag version number
-        id: get_version
-        uses: battila7/get-version-action@90eb8fc70f6dfcf3f9b95ed8f164d2c05038e729 # v2.2.1
 
       # Generate release notes with commit links
       - name: Generate Release Notes
         id: generate_notes
         run: |
-          # Get previous tag
-          PREVIOUS_TAG=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || echo "")
-          
-          # If no previous tag, get all commits
-          if [ -z "$PREVIOUS_TAG" ]; then
-            COMMITS=$(git log --pretty=format:"- [%s](https://github.com/${{ github.repository }}/commit/%H)" --reverse)
+          previous_tag=$(git describe --tags --abbrev=0 HEAD^ 2>/dev/null || true)
+          format="- [%s]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/%H)"
+          if [[ -z "$previous_tag" ]]; then
+            commits=$(git log --pretty="format:$format" --reverse)
           else
-            COMMITS=$(git log --pretty=format:"- [%s](https://github.com/${{ github.repository }}/commit/%H)" ${PREVIOUS_TAG}..HEAD --reverse)
+            commits=$(git log --pretty="format:$format" --reverse "$previous_tag..HEAD")
           fi
-          
-          # Format release notes
-          FORMATTED_NOTES="## Changes\n${COMMITS}"
-          echo "RELEASE_NOTES<<EOF" >> $GITHUB_ENV
-          echo -e "${FORMATTED_NOTES}" >> $GITHUB_ENV
-          echo "EOF" >> $GITHUB_ENV
-
-      # Bump version in source files and push back to main
-      - name: Update version
-        run: |
-          VERSION=${{ steps.get_version.outputs.version }}
-          echo "Updating version to $VERSION"
-
-          git checkout main
-          git pull origin main
-
-          jq --arg v "$VERSION" '.version = $v' package.json > package.tmp.json && mv package.tmp.json package.json
-          jq --arg v "$VERSION" '.version = $v' src/module.json > src/module.tmp.json && mv src/module.tmp.json src/module.json
-
-          git config --global user.name 'github-actions[bot]'
-          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
-
-          git add package.json src/module.json
-          if git diff --cached --quiet; then
-            echo "Version already up to date, skipping commit"
-          else
-            git commit -m "bump version to $VERSION [skip ci]"
-            git push origin main
-          fi
+          printf 'RELEASE_NOTES<<EOF\n## Changes\n%s\nEOF\n' "$commits" >> "$GITHUB_ENV"
 
       - name: Run Vite build
         env:
-          MODULE_VERSION: ${{steps.get_version.outputs.version-without-v}}
+          MODULE_VERSION: ${{ steps.release_version.outputs.version }}
           GH_PROJECT: ${{github.repository}}
           GH_TAG: ${{github.ref_name}}
         run: pnpm build
 
       - name: Create zip archive
         working-directory: dist
-        run: zip -r ./module.zip module.json styles/ scripts/ templates/ languages/
+        run: |
+          paths=(module.json styles/ scripts/ languages/)
+          if [[ -d templates/ ]]; then
+            paths+=(templates/)
+          fi
+          zip -r ./module.zip "${paths[@]}"
+
+      - name: Stage CycloneDX SBOM
+        run: cp sbom.cdx.json dist/sbom.cdx.json
 
       - name: Create GitHub Release
         id: create_version_release
         uses: ncipollo/release-action@339a81892b84b4eeb0f6e744e4574d79d0d9b8dd # v1.21.0
         with:
           allowUpdates: false
-          name: Release ${{ steps.get_version.outputs.version }}
+          name: Release ${{ steps.release_version.outputs.version }}
           draft: false
           prerelease: false
           token: ${{ secrets.GH_PAT }}
-          artifacts: "./dist/module.json, ./dist/module.zip"
+          artifacts: "./dist/module.json, ./dist/module.zip, ./dist/sbom.cdx.json"
           tag: ${{ github.ref_name }}
           body: ${{ env.RELEASE_NOTES }}
 
       - name: Prepare Foundry VTT API request
+        env:
+          PACKAGE_ID: ${{ secrets.PACKAGE_ID }}
+          RELEASE_VERSION: ${{ steps.release_version.outputs.version }}
         run: |
-          # Create a JSON file with the request payload
-          cat > foundry_request.json << EOF
-          {
-            "id": "${{ secrets.PACKAGE_ID }}",
-            "release": {
-              "version": "${{steps.get_version.outputs.version}}",
-              "manifest": "https://github.com/${{github.repository}}/releases/download/${{github.ref_name}}/module.json",
-              "notes": "https://github.com/${{github.repository}}/releases/tag/${{github.ref_name}}",
-              "compatibility": $(jq -r '.compatibility' dist/module.json)
-            }
-          }
-          EOF
+          jq --arg id "$PACKAGE_ID" --arg version "$RELEASE_VERSION" \
+            --arg manifest "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/module.json" \
+            --arg notes "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$GITHUB_REF_NAME" \
+            '{id: $id, release: {version: $version, manifest: $manifest, notes: $notes, compatibility}}' \
+            dist/module.json > foundry_request.json
 
       - name: Publish to Foundry VTT
         run: |

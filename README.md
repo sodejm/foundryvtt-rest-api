@@ -84,6 +84,9 @@ curl -X GET "https://foundryrestapi.com/clients" \
 
 ---
 
+See the [software bill of materials](docs/sbom.md) for the dependency inventory
+and release instructions.
+
 ## Links
 
 - 📖 [API Documentation](https://foundryrestapi.com/docs)

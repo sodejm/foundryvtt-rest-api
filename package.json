@@ -5,10 +5,13 @@
   "author": "ThreeHats",
   "license": "MIT",
   "private": true,
+  "packageManager": "pnpm@12.23.0",
   "scripts": {
     "build": "tsc && vite build",
     "dev": "tsc && vite build --watch",
-    "test": "jest"
+    "test": "jest",
+    "sbom": "node scripts/sbom.mjs --write",
+    "sbom:check": "node scripts/sbom.mjs --check"
   },
   "devDependencies": {
     "@league-of-foundry-developers/foundry-vtt-types": "^9.280.1",
